@@ -1,16 +1,18 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, Subset
 import pandas as pd
 import numpy as np
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
+from sklearn.model_selection import StratifiedKFold
 from tqdm import tqdm
 import os
 from transformers import RobertaModel, RobertaTokenizer, RobertaConfig
 import warnings
 
 warnings.filterwarnings('ignore')
+
 
 # Set random seed
 def set_seed(seed=42):
@@ -19,7 +21,9 @@ def set_seed(seed=42):
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
 
+
 set_seed(42)
+
 
 # Dataset class
 class SarcasmDataset(Dataset):
@@ -273,7 +277,7 @@ class SarcasmDetectionModel(nn.Module):
         return logits, fusion_weight
 
 
-# Training function
+# Training function (single epoch)
 def train_epoch(model, dataloader, criterion, optimizer, device, scheduler=None):
     model.train()
     total_loss = 0
@@ -354,8 +358,9 @@ def validate_epoch(model, dataloader, criterion, device):
     precision = precision_score(all_labels, all_preds, average='binary')
     recall = recall_score(all_labels, all_preds, average='binary')
     f1 = f1_score(all_labels, all_preds, average='binary')
+    conf_matrix = confusion_matrix(all_labels, all_preds)
 
-    return avg_loss, accuracy, precision, recall, f1, all_fusion_weights
+    return avg_loss, accuracy, precision, recall, f1, conf_matrix, all_fusion_weights
 
 
 # Test function
@@ -405,50 +410,17 @@ def test_model(model, dataloader, device):
     }
 
 
-# Main training function
-def main(train_csv, test_csv, epochs, batch_size, lr):
-    # Set device
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Using device: {device}")
-
-    # Initialize RoBERTa tokenizer and model
-    tokenizer = RobertaTokenizer.from_pretrained('roberta-base')  # Replace with RoBERTa Tokenizer
-    model = SarcasmDetectionModel(num_labels=2)
-    model.to(device)
-
-    # Create datasets
-    train_dataset = SarcasmDataset(train_csv, tokenizer)
-    test_dataset = SarcasmDataset(test_csv, tokenizer)
-
-    # Create data loaders
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=2)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=2)
-
-    print(f"Train dataset size: {len(train_dataset)}")
-    print(f"Test dataset size: {len(test_dataset)}")
-
-    # Define loss function and optimizer
-    criterion = nn.CrossEntropyLoss()
-    optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
-
-    # Learning rate scheduler
-    total_steps = len(train_loader) * epochs
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
-
-    # Training history
-    history = {
+# Train single fold model
+def train_fold(model, train_loader, val_loader, criterion, optimizer, scheduler, device, epochs, fold_idx):
+    """Train model for a single fold and return best results"""
+    best_val_f1 = 0
+    best_model_state = None
+    fold_history = {
         'train_loss': [], 'train_acc': [], 'train_f1': [],
         'val_loss': [], 'val_acc': [], 'val_f1': []
     }
 
-    # Training loop
-    best_val_f1 = 0
-    best_model_state = None
-
-    print("\n" + "=" * 50)
-    print("Starting training (RoBERTa) ...")
-    print("=" * 50)
-
+    print(f"\n=== Fold {fold_idx + 1} Training ===")
     for epoch in range(epochs):
         print(f"\nEpoch {epoch + 1}/{epochs}")
         print("-" * 30)
@@ -458,89 +430,255 @@ def main(train_csv, test_csv, epochs, batch_size, lr):
             model, train_loader, criterion, optimizer, device, scheduler
         )
 
-        # Validation (use part of training set as validation for simplicity)
-        val_loss, val_acc, val_prec, val_rec, val_f1, _ = validate_epoch(
-            model, train_loader, criterion, device
+        # Validation
+        val_loss, val_acc, val_prec, val_rec, val_f1, val_conf, _ = validate_epoch(
+            model, val_loader, criterion, device
         )
 
         # Record history
-        history['train_loss'].append(train_loss)
-        history['train_acc'].append(train_acc)
-        history['train_f1'].append(train_f1)
-        history['val_loss'].append(val_loss)
-        history['val_acc'].append(val_acc)
-        history['val_f1'].append(val_f1)
+        fold_history['train_loss'].append(train_loss)
+        fold_history['train_acc'].append(train_acc)
+        fold_history['train_f1'].append(train_f1)
+        fold_history['val_loss'].append(val_loss)
+        fold_history['val_acc'].append(val_acc)
+        fold_history['val_f1'].append(val_f1)
 
         # Print results
         print(f"Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f}, Train F1: {train_f1:.4f}")
         print(f"Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}, Val F1: {val_f1:.4f}")
 
-        # Save best model
+        # Save best model for this fold
         if val_f1 > best_val_f1:
             best_val_f1 = val_f1
             best_model_state = model.state_dict().copy()
-            print(f"New best model! Val F1: {val_f1:.4f}")
+            print(f"Fold {fold_idx + 1} New best model! Val F1: {val_f1:.4f}")
 
-    # Load best model
-    if best_model_state:
-        model.load_state_dict(best_model_state)
-        print(f"\nLoaded best model with Val F1: {best_val_f1:.4f}")
+    # Load best model for this fold
+    model.load_state_dict(best_model_state)
+
+    # Evaluate best model on validation set
+    val_loss, val_acc, val_prec, val_rec, val_f1, val_conf, _ = validate_epoch(
+        model, val_loader, criterion, device
+    )
+
+    fold_results = {
+        'best_val_f1': best_val_f1,
+        'val_accuracy': val_acc,
+        'val_precision': val_prec,
+        'val_recall': val_rec,
+        'val_confusion_matrix': val_conf,
+        'history': fold_history
+    }
+
+    return model, fold_results
+
+
+# Main cross validation function
+def cross_validation_main(train_csv, test_csv, n_splits=5, epochs=10, batch_size=16, lr=1e-5):
+    # Set device
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Using device: {device}")
+    print(f"\n=== Starting {n_splits}-Fold Cross Validation ===")
+
+    # Initialize RoBERTa tokenizer
+    tokenizer = RobertaTokenizer.from_pretrained('roberta-base')
+
+    # Create full datasets
+    full_train_dataset = SarcasmDataset(train_csv, tokenizer)
+    test_dataset = SarcasmDataset(test_csv, tokenizer)
+
+    # Get labels for stratified split
+    labels = full_train_dataset.data['label'].values
+
+    # Initialize stratified K-fold (preserve label distribution)
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+
+    # Store results for all folds
+    cv_results = {
+        'fold_results': [],
+        'avg_accuracy': 0,
+        'avg_precision': 0,
+        'avg_recall': 0,
+        'avg_f1': 0,
+        'all_confusion_matrices': []
+    }
+
+    # Cross validation loop
+    for fold_idx, (train_idx, val_idx) in enumerate(skf.split(range(len(full_train_dataset)), labels)):
+        # Create fold datasets
+        train_dataset = Subset(full_train_dataset, train_idx)
+        val_dataset = Subset(full_train_dataset, val_idx)
+
+        # Create data loaders
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=2)
+        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=2)
+
+        # Initialize new model for each fold (avoid weight leakage)
+        model = SarcasmDetectionModel(num_labels=2)
+        model.to(device)
+
+        # Define loss function and optimizer
+        criterion = nn.CrossEntropyLoss()
+        optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+
+        # Learning rate scheduler
+        total_steps = len(train_loader) * epochs
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
+
+        # Train fold
+        model, fold_result = train_fold(
+            model, train_loader, val_loader, criterion, optimizer, scheduler,
+            device, epochs, fold_idx
+        )
+
+        # Save fold results
+        cv_results['fold_results'].append(fold_result)
+        cv_results['all_confusion_matrices'].append(fold_result['val_confusion_matrix'])
+
+        # Save fold model
+        torch.save({
+            'fold_idx': fold_idx,
+            'model_state_dict': model.state_dict(),
+            'fold_results': fold_result
+        }, f'sarcasm_roberta_fold_{fold_idx + 1}.pth')
+
+        print(f"\nFold {fold_idx + 1} completed. Best Val F1: {fold_result['best_val_f1']:.4f}")
+
+    # Calculate average metrics across all folds
+    accuracies = [f['val_accuracy'] for f in cv_results['fold_results']]
+    precisions = [f['val_precision'] for f in cv_results['fold_results']]
+    recalls = [f['val_recall'] for f in cv_results['fold_results']]
+    f1_scores = [f['best_val_f1'] for f in cv_results['fold_results']]
+
+    cv_results['avg_accuracy'] = np.mean(accuracies)
+    cv_results['avg_precision'] = np.mean(precisions)
+    cv_results['avg_recall'] = np.mean(recalls)
+    cv_results['avg_f1'] = np.mean(f1_scores)
+
+    # Print cross validation summary
+    print("\n" + "=" * 60)
+    print(f"{n_splits}-Fold Cross Validation Summary")
+    print("=" * 60)
+    print(f"Average Accuracy:  {cv_results['avg_accuracy']:.4f} (±{np.std(accuracies):.4f})")
+    print(f"Average Precision: {cv_results['avg_precision']:.4f} (±{np.std(precisions):.4f})")
+    print(f"Average Recall:    {cv_results['avg_recall']:.4f} (±{np.std(recalls):.4f})")
+    print(f"Average F1-Score:  {cv_results['avg_f1']:.4f} (±{np.std(f1_scores):.4f})")
+
+    # Train final model on full training data
+    print("\n" + "=" * 60)
+    print("Training final model on full training data")
+    print("=" * 60)
+
+    # Initialize final model
+    final_model = SarcasmDetectionModel(num_labels=2)
+    final_model.to(device)
+
+    # Create full train loader
+    full_train_loader = DataLoader(full_train_dataset, batch_size=batch_size, shuffle=True, num_workers=2)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=2)
+
+    # Final model training
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.AdamW(final_model.parameters(), lr=lr, weight_decay=0.01)
+    total_steps = len(full_train_loader) * epochs
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
+
+    best_final_f1 = 0
+    final_history = {
+        'train_loss': [], 'train_acc': [], 'train_f1': []
+    }
+
+    for epoch in range(epochs):
+        print(f"\nFinal Model Epoch {epoch + 1}/{epochs}")
+        print("-" * 30)
+
+        train_loss, train_acc, train_prec, train_rec, train_f1 = train_epoch(
+            final_model, full_train_loader, criterion, optimizer, device, scheduler
+        )
+
+        final_history['train_loss'].append(train_loss)
+        final_history['train_acc'].append(train_acc)
+        final_history['train_f1'].append(train_f1)
+
+        print(f"Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f}, Train F1: {train_f1:.4f}")
+
+        if train_f1 > best_final_f1:
+            best_final_f1 = train_f1
+            best_final_state = final_model.state_dict().copy()
+
+    # Load best final model
+    final_model.load_state_dict(best_final_state)
 
     # Evaluate on test set
-    print("\n" + "=" * 50)
-    print("Evaluating on test set...")
-    print("=" * 50)
+    print("\n" + "=" * 60)
+    print("Evaluating final model on test set")
+    print("=" * 60)
 
-    test_results = test_model(model, test_loader, device)
+    test_results = test_model(final_model, test_loader, device)
 
     # Print test results
-    print("\nTest results:")
+    print("\nFinal Model Test Results:")
     print(f"Accuracy:  {test_results['accuracy']:.4f}")
     print(f"Precision: {test_results['precision']:.4f}")
     print(f"Recall:    {test_results['recall']:.4f}")
     print(f"F1-Score:  {test_results['f1_score']:.4f}")
-    print(f"\nConfusion matrix:")
+    print(f"\nConfusion Matrix:")
     print(test_results['confusion_matrix'])
 
-    # Save model
+    # Save final model and all results
     torch.save({
-        'model_state_dict': model.state_dict(),
-        'test_results': test_results,
-        'history': history
-    }, 'sarcasm_detection_roberta_model.pth')
+        'cv_results': cv_results,
+        'final_model_state_dict': final_model.state_dict(),
+        'final_history': final_history,
+        'test_results': test_results
+    }, 'sarcasm_detection_roberta_cv_final.pth')
 
-    print("\nModel saved as 'sarcasm_detection_roberta_model.pth'")
+    # Save detailed test predictions
+    results_df = pd.DataFrame({
+        'true_labels': test_results['labels'],
+        'predicted_labels': test_results['predictions'],
+        'sarcasm_probability': [p[1] for p in test_results['probabilities']],
+        'fusion_weight': [w[0] for w in test_results['fusion_weights']]
+    })
+    results_df.to_csv('roberta_cv_test_predictions.csv', index=False)
 
-    return model, test_results, history
+    # Save CV summary
+    cv_summary_df = pd.DataFrame({
+        'Fold': [f'Fold {i + 1}' for i in range(n_splits)] + ['Average', 'Std'],
+        'Accuracy': accuracies + [cv_results['avg_accuracy'], np.std(accuracies)],
+        'Precision': precisions + [cv_results['avg_precision'], np.std(precisions)],
+        'Recall': recalls + [cv_results['avg_recall'], np.std(recalls)],
+        'F1-Score': f1_scores + [cv_results['avg_f1'], np.std(f1_scores)]
+    })
+    cv_summary_df.to_csv('roberta_cv_summary.csv', index=False)
+
+    print("\n=== All Results Saved ===")
+    print("1. Cross validation summary: roberta_cv_summary.csv")
+    print("2. Test predictions: roberta_cv_test_predictions.csv")
+    print("3. Final model and results: sarcasm_detection_roberta_cv_final.pth")
+    print(f"4. Fold models: sarcasm_roberta_fold_1~{n_splits}.pth")
+
+    return final_model, cv_results, test_results
 
 
 # Example usage
 if __name__ == "__main__":
-
+    # Data paths
     train_csv = "train_data.csv"
     test_csv = "test_data.csv"
 
-    # Run training and testing
+    # Run cross validation
     try:
-        model, test_results, history = main(
+        final_model, cv_results, test_results = cross_validation_main(
             train_csv=train_csv,
             test_csv=test_csv,
-            epochs=10,  # Number of training epochs
-            batch_size=16,  # Batch size
-            lr=1e-5  # learning rate
+            n_splits=5,  # 5-fold cross validation
+            epochs=10,  # Training epochs per fold
+            batch_size=16,
+            lr=1e-5
         )
-
-        # Save detailed results to file
-        results_df = pd.DataFrame({
-            'true_labels': test_results['labels'],
-            'predicted_labels': test_results['predictions'],
-            'sarcasm_probability': [p[1] for p in test_results['probabilities']],
-            'fusion_weight': [w[0] for w in test_results['fusion_weights']]
-        })
-        results_df.to_csv('roberta_test_predictions.csv', index=False)
-        print("\nDetailed prediction results saved to 'roberta_test_predictions.csv'")
-
     except Exception as e:
         print(f"Error during execution: {e}")
         import traceback
+
         traceback.print_exc()
